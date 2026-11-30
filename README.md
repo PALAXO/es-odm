@@ -145,10 +145,12 @@ await bulk.save();
 `search()` takes `from` and `size` from its arguments, falling back to the ones in the body, and the result is not always a plain page:
 
 - **No `from`/`size` at all** means *download everything*. The library opens an implicit Point in Time and pages through the entire result set with `search_after`, so the result is complete regardless of size. With an explicit `pitId` it is a single page of `_getBulkSize()` hits instead — the paging is then yours.
-- **`from + size` above `es:maxResults` (10000)** also switches to an implicit PIT, because Elasticsearch itself refuses such a window — unless an explicit `pitId` is given, which caps `size` at `es:maxResults` instead.
+- **`from + size` above `es:maxResults` (10000)** also switches to an implicit PIT, because Elasticsearch itself refuses such a window — unless an explicit `pitId` is given, which caps `size` at `es:maxResults` instead. A zero `size` never does, whatever `from` is.
 - **Otherwise** it is one ordinary search.
 
 An implicitly opened PIT is always closed, including when a request fails. A PIT you opened yourself through `openPIT()` is never closed for you.
+
+An implicit PIT computes the aggregations and the total by its first request only. The hits in front of `from` are skipped in large pages fetched without their source, highlighting and the other per-hit parts, so a deep `from` stays cheap — the indices are expected to keep `index.max_result_window` at least at `es:maxResults`. A search with `collapse` is the exception: Elasticsearch refuses `collapse` along with the cursor of a PIT paging, so such a search works only while it returns fewer hits than one page of `_getBulkSize()`, the ones in front of `from` included. A search with `knn` or `semantic` keeps its ordinary pages too, as the hits they return depend on the page size, and so does one with a `wrapper` query, whose content cannot be inspected. A `rescore` cannot be paged through a PIT at all — a search through an implicit or explicit PIT, and so the iterators, refuse it with a 400 `ResponseError` (`illegal_argument_exception`).
 
 The returned array carries non-enumerable paging metadata: `_total` (unless `trackTotalHits: false`), `aggregations`, `_lastPosition` (the cursor for the next page) and `pitId` when you paged through an explicit PIT.
 
@@ -293,7 +295,7 @@ import {
   - `refresh` — Point in Time keep-alive in seconds
   - `trackTotalHits` — whether `_total` is populated, default `true`
   - `autoPitSort` — whether an explicit PIT without a `sort` gets an ascending `_shard_doc` sort, default `true`
-- **`static async *bulkIterator(?body, ?additional)`** — async generator yielding whole pages; the page size comes from `_getBulkSize()`. It pages through a PIT itself, so it reads only `cache`, `source`, `refresh`, `trackTotalHits` and `pitId` out of `additional` — `searchAfter` and `autoPitSort` are its own business.
+- **`static async *bulkIterator(?body, ?additional)`** — async generator yielding whole pages; the page size comes from `_getBulkSize()`. It pages through a PIT itself, so it reads only `cache`, `source`, `refresh`, `trackTotalHits` and `pitId` out of `additional` — `searchAfter` and `autoPitSort` are its own business. The aggregations and the total are computed by the first page only; every page carries the very same `aggregations` object and `_total` value.
 - **`static async *itemIterator(?body, ?additional)`** — async generator yielding single documents. Same subset of `additional` as `bulkIterator`, with `trackTotalHits` forced to `false`.
 - **`static async findAll(?source)`** — every document of the alias.
 - **`static async find(ids, ?source)`** — documents by id, through `search`. Ids that do not exist are recorded in the result's status ledger as `404` / `RESOURCE:NOT_FOUND`, so the array can be shorter than the id list; with `source` the result is a plain array without a ledger, so a missing id just leaves no hit.

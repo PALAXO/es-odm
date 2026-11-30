@@ -2,7 +2,7 @@ import Joi from 'joi';
 import { Readable } from 'stream';
 
 import bootstrapTest from '../bootstrapTests.js';
-import { createClass, BulkArray, BaseModel, JointModel, esClient, setClient } from '../../index.js';
+import { createClass, BulkArray, BaseModel, JointModel, esClient, esErrors, setClient } from '../../index.js';
 
 describe(`BaseModel class`, function() {
     this.timeout(testTimeout);
@@ -21,6 +21,60 @@ describe(`BaseModel class`, function() {
             headers: {},
             meta: {}
         };
+    }
+
+    /**
+     * Runs given function and records the parameters of every search request it sent - the requests still reach
+     * the cluster, the client method is only observed, and it is restored afterwards
+     * @param fn {function(): Promise<*>} Function to run
+     * @returns {Promise<{result: *, requests: Array<Object>}>} Result of the function and the recorded request parameters
+     */
+    async function recordSearchRequests(fn) {
+        const client = esClient.client;
+        const originalSearch = client.search;
+        const requests = [];
+        client.search = function(params, options) {
+            requests.push(params);
+            return originalSearch.call(this, params, options);
+        };
+
+        try {
+            const result = await fn();
+            return { result, requests };
+        } finally {
+            delete client.search;
+            if (client.search !== originalSearch) {
+                client.search = originalSearch;
+            }
+        }
+    }
+
+    /**
+     * Runs given function over an own index of six documents ("order" 0-5, "group" g0/g1, a "text" with a growing
+     * number of "hello" words) searched in pages of two documents, and deletes the index afterwards
+     * @param fn {function(typeof BaseModel): Promise<void>} Function receiving the class of the index
+     * @returns {Promise<void>}
+     */
+    async function withSkippingIndex(fn) {
+        await bootstrapTest.createIndex(`odmtest_skipping`, `abc123`);
+        try {
+            class SkippingClass extends createClass(`skipping`) {
+                static async _getBulkSize() {
+                    return 2;
+                }
+            }
+
+            const operations = [];
+            for (let i = 0; i < 6; i++) {
+                operations.push({ index: { _index: `odmtest_skipping`, _id: `doc${i}` } });
+                operations.push({ order: i, group: `g${i % 2}`, text: `${`hello `.repeat(i + 1)}word${i}` });
+            }
+            await bootstrapTest.client.bulk({ operations: operations, refresh: true });
+
+            await fn(SkippingClass.in(`odmtest`));
+        } finally {
+            await bootstrapTest.deleteIndex(`odmtest_skipping`, `abc123`);
+        }
     }
 
     describe(`class preparations`, () => {
@@ -1395,6 +1449,364 @@ describe(`BaseModel class`, function() {
             await expect(AlteringClass.in(`odmtest`).search({ query: { match_all: {} } }, 0, 10))
                 .to.be.eventually.rejectedWith(`Body must be an object!`);
         });
+
+        it(`skips the hits in front of "from" without fetching them in an implicit PIT`, async () => {
+            await withSkippingIndex(async (MyClass) => {
+                const body = {
+                    query: { match: { text: `hello` } },
+                    sort: [{ order: `asc` }],
+                    aggs: { groups: { terms: { field: `group.keyword` } } },
+                    highlight: { fields: { text: {} } },
+                    explain: true
+                };
+                const originalBody = structuredClone(body);
+
+                //No size -> implicit PIT; pages of 2 documents
+                const { result, requests } = await recordSearchRequests(() => MyClass.search(body, 3));
+                expect(result.map((item) => item._id)).to.deep.equal([`doc3`, `doc4`, `doc5`]);
+                expect(result._total).to.equal(6);
+                expect(result.aggregations.groups.buckets.map((bucket) => `${bucket.key}:${bucket.doc_count}`).sort()).to.deep.equal([`g0:3`, `g1:3`]);
+                expect(result[0]._highlight.text).to.be.an(`array`);
+                expect(result[0].text).to.equal(`hello hello hello hello word3`);
+                expect(body).to.deep.equal(originalBody);
+
+                //One skip page exactly up to "from", then ordinary pages until a short one
+                expect(requests.map((request) => request.size)).to.deep.equal([3, 2, 2]);
+                const [skipPage, ...pages] = requests;
+                expect(skipPage._source).to.equal(false);
+                expect(skipPage.highlight).to.be.undefined;
+                expect(skipPage.explain).to.be.undefined;
+                expect(skipPage.query).to.deep.equal(body.query);
+                expect(skipPage.sort).to.deep.equal(body.sort);
+
+                //The first request computes the aggregations and the total, even though it is a skip page
+                expect(skipPage.aggs).to.deep.equal(body.aggs);
+                expect(skipPage.track_total_hits).to.equal(true);
+
+                for (const page of pages) {
+                    expect(page._source).to.be.undefined;
+                    expect(page.highlight).to.deep.equal(body.highlight);
+                    expect(page.aggs).to.be.undefined;
+                    expect(page.track_total_hits).to.equal(false);
+                }
+            });
+        });
+
+        it(`skips the hits in front of "from" in pages of the result window`, async () => {
+            await bootstrapTest.createIndex(`odmtest_deepskip`, `abc123`);
+            try {
+                const MyClass = createClass(`deepskip`).in(`odmtest`);
+                const count = 25000;
+                const operations = [];
+                for (let i = 0; i < count; i++) {
+                    operations.push({ index: { _index: `odmtest_deepskip`, _id: `id_${i}` } });
+                    operations.push({ order: i });
+                }
+                await bootstrapTest.client.bulk({ operations: operations, refresh: true });
+
+                const sort = [{ order: `asc` }];
+                const pageSize = await MyClass._getBulkSize();
+                expect(pageSize).to.be.within(15, 5000);    //the expected request sizes below rely on it
+
+                //Skip pages capped at the window; the rest of "from", smaller than an ordinary page, is dropped from the ordinary page
+                let { result, requests } = await recordSearchRequests(() => MyClass.search({ sort: sort }, 20005, 10));
+                expect(result.map((item) => item.order)).to.deep.equal(Array.from({ length: 10 }, (_, i) => 20005 + i));
+                expect(result._total).to.equal(count);
+                expect(requests.map((request) => request.size)).to.deep.equal([10000, 10000, 15]);
+                expect(requests.map((request) => request._source)).to.deep.equal([false, false, void 0]);
+
+                //"from" right at a page boundary
+                ({ result, requests } = await recordSearchRequests(() => MyClass.search({ sort: sort }, 20000, 10)));
+                expect(result.map((item) => item.order)).to.deep.equal(Array.from({ length: 10 }, (_, i) => 20000 + i));
+                expect(requests.map((request) => request.size)).to.deep.equal([10000, 10000, 10]);
+
+                //A size above the page size is fetched in ordinary pages once "from" is reached
+                ({ result, requests } = await recordSearchRequests(() => MyClass.search({ sort: sort }, 15000, pageSize + 1)));
+                expect(result.length).to.equal(pageSize + 1);
+                expect(result[0].order).to.equal(15000);
+                expect(result.at(-1).order).to.equal(15000 + pageSize);
+                expect(requests.map((request) => request.size)).to.deep.equal([10000, 5000, pageSize, 1]);
+
+                //"from" equal to the total - the last skip page is full, the next ordinary one is empty
+                ({ result, requests } = await recordSearchRequests(() => MyClass.search({ sort: sort }, count, 10)));
+                expect(result.length).to.equal(0);
+                expect(result._total).to.equal(count);
+                expect(requests.map((request) => request.size)).to.deep.equal([10000, 10000, 5000, 10]);
+
+                //"from" beyond the total - the paging stops at the first short skip page
+                ({ result, requests } = await recordSearchRequests(() => MyClass.search({ sort: sort }, 30000, 10)));
+                expect(result.length).to.equal(0);
+                expect(result._total).to.equal(count);
+                expect(requests.map((request) => request.size)).to.deep.equal([10000, 10000, 10000]);
+            } finally {
+                await bootstrapTest.deleteIndex(`odmtest_deepskip`, `abc123`);
+            }
+        });
+
+        it(`skips the hits in front of "from" when plain objects are requested`, async () => {
+            await withSkippingIndex(async (MyClass) => {
+                const body = {
+                    sort: [{ order: `asc` }],
+                    fields: [`order`],
+                    docvalue_fields: [`group.keyword`],
+                    stored_fields: [`order`],
+                    script_fields: { double: { script: `doc['order'].value * 2` } }
+                };
+
+                const { result, requests } = await recordSearchRequests(() => MyClass.search(body, 4, void 0, { source: [`order`] }));
+                expect(result.map((hit) => hit._id)).to.deep.equal([`doc4`, `doc5`]);
+                expect(result.map((hit) => hit._source)).to.deep.equal([{ order: 4 }, { order: 5 }]);
+                expect(result[0].fields.order).to.deep.equal([4]);
+                expect(result[0].fields[`group.keyword`]).to.deep.equal([`g0`]);
+                expect(result[0].fields.double).to.deep.equal([8]);
+                expect(result._lastPosition).to.deep.equal(result[1].sort);
+
+                const [skipPage, page] = requests;
+                expect(skipPage._source).to.equal(false);
+                expect(skipPage.stored_fields).to.be.undefined;
+                expect(skipPage.fields).to.be.undefined;
+                expect(skipPage.docvalue_fields).to.be.undefined;
+                expect(skipPage.script_fields).to.be.undefined;
+                expect(page._source).to.deep.equal([`order`]);
+                expect(page.stored_fields).to.deep.equal([`order`]);
+                expect(page.fields).to.deep.equal([`order`]);
+                expect(page.script_fields).to.deep.equal(body.script_fields);
+            });
+        });
+
+        it(`keeps the ordinary pages of a search whose hits depend on the page size`, async () => {
+            await bootstrapTest.client.indices.create({
+                index: `odmtest_vectors-abc123`,
+                aliases: { odmtest_vectors: { is_write_index: true } },
+                mappings: { properties: { order: { type: `integer` }, vector: { type: `dense_vector`, dims: 2 } } }
+            });
+            try {
+                class VectorClass extends createClass(`vectors`) {
+                    static async _getBulkSize() {
+                        return 2;
+                    }
+                }
+                const MyClass = VectorClass.in(`odmtest`);
+
+                const operations = [];
+                for (let i = 0; i < 6; i++) {
+                    operations.push({ index: { _index: `odmtest_vectors`, _id: `vector${i}` } });
+                    operations.push({ order: i, vector: [i, 1] });
+                }
+                await bootstrapTest.client.bulk({ operations: operations, refresh: true });
+
+                //Without "k" the number of nearest neighbours is the size of each request
+                const body = { query: { knn: { field: `vector`, query_vector: [0, 1] } } };
+                const { requests } = await recordSearchRequests(() => MyClass.search(body, 4));
+                expect(requests.length).to.be.at.least(1);
+                expect(requests.every((request) => request.size === 2 && request._source === void 0)).to.equal(true);
+
+                //The content of a "wrapper" query cannot be inspected
+                const wrapped = { query: { wrapper: { query: Buffer.from(JSON.stringify({ match_all: {} })).toString(`base64`) } } };
+                const { result: wrappedResult, requests: wrappedRequests } = await recordSearchRequests(() => MyClass.search(wrapped, 4));
+                expect(wrappedResult.length).to.equal(2);
+                expect(wrappedRequests.map((request) => request.size)).to.deep.equal([2, 2, 2, 2]);
+                expect(wrappedRequests.every((request) => request._source === void 0)).to.equal(true);
+            } finally {
+                await bootstrapTest.client.indices.delete({ index: `odmtest_vectors-abc123`, ignore_unavailable: true });
+            }
+        });
+
+        it(`refuses a rescore paged through a PIT`, async () => {
+            await withSkippingIndex(async (SkippingClass) => {
+                const openedIds = [];
+                const closedIds = [];
+                class SpyClass extends SkippingClass {
+                    static async openPIT() {
+                        const id = await super.openPIT();
+                        openedIds.push(id);
+                        return id;
+                    }
+
+                    static async closePIT(id) {
+                        closedIds.push(id);
+                        return super.closePIT(id);
+                    }
+                }
+
+                //A page ending with a rescored hit would come back again and again through "search_after"
+                const body = { query: { match_all: {} }, sort: [`_score`], rescore: { window_size: 2, query: { rescore_query: { match_all: {} } } } };
+                const expectRefused = async (promise) => {
+                    let thrownError;
+                    try {
+                        await promise;
+                    } catch (error) {
+                        thrownError = error;
+                    }
+                    expect(thrownError).to.be.an.instanceOf(esErrors.ResponseError);
+                    expect(thrownError.statusCode).to.equal(400);
+                    expect(thrownError.body.error.type).to.equal(`illegal_argument_exception`);
+                    expect(thrownError.message).to.include(`Cannot use [rescore] in conjunction with a Point in Time.`);
+                };
+
+                //Implicit PIT - refused before any PIT is opened
+                await expectRefused(SpyClass.search(body));
+                await expectRefused(SpyClass.search(body, 9999, 2));
+                expect(openedIds.length).to.equal(0);
+
+                //Explicit PIT and the iterators, which page through one
+                const myPIT = await SkippingClass.openPIT();
+                try {
+                    await expectRefused(SpyClass.search(body, 0, 2, { pitId: myPIT }));
+                } finally {
+                    await SkippingClass.closePIT(myPIT);
+                }
+                await expectRefused((async () => {
+                    for await (const bulk of SpyClass.bulkIterator(body)) {
+                        expect(bulk).to.be.undefined;
+                    }
+                })());
+                expect(closedIds).to.deep.equal(openedIds);     //the PIT of the iterator is closed again
+
+                //A single ordinary search serves it
+                const results = await SpyClass.search(body, 0, 10);
+                expect(results.length).to.equal(6);
+            });
+        });
+
+        it(`serves a collapsed search fitting a single page without any skip page`, async () => {
+            await withSkippingIndex(async (SkippingClass) => {
+                //ES refuses "collapse" along with the "search_after" of a PIT, so a collapsed search must stay a single request
+                class WideClass extends SkippingClass {
+                    static async _getBulkSize() {
+                        return 10;
+                    }
+                }
+                const body = {
+                    sort: [{ 'group.keyword': `asc` }],
+                    collapse: { field: `group.keyword`, inner_hits: { name: `members`, size: 3, sort: [{ order: `asc` }] } }
+                };
+
+                const { result, requests } = await recordSearchRequests(() => WideClass.search(body, 1, void 0, { source: true }));
+                expect(result.length).to.equal(1);
+                expect(result[0]._source.group).to.equal(`g1`);
+                expect(result[0].inner_hits.members.hits.hits.map((hit) => hit._id)).to.deep.equal([`doc1`, `doc3`, `doc5`]);
+
+                expect(requests.length).to.equal(1);
+                expect(requests[0]._source).to.equal(true);
+                expect(requests[0].collapse).to.deep.equal(body.collapse);
+            });
+        });
+
+        it(`returns the same hits with and without skipping when sorted by score`, async () => {
+            await withSkippingIndex(async (MyClass) => {
+                //Every document holds a different number of "hello" words, so each has its own score
+                const query = { match: { text: `hello` } };
+                const sorts = [
+                    [`_score`],
+                    [{ _script: { type: `number`, script: `_score * 100`, order: `desc` } }]
+                ];
+
+                for (const sort of sorts) {
+                    const body = { query: query, sort: sort };
+                    const all = await MyClass.search(body);
+                    expect(all.length).to.equal(6);
+                    expect(new Set(all.map((item) => item._sort[0])).size).to.equal(6);
+
+                    const { result: skipped, requests } = await recordSearchRequests(() => MyClass.search(body, 2));
+                    expect(skipped.map((item) => item._id)).to.deep.equal(all.slice(2).map((item) => item._id));
+                    expect(skipped.map((item) => item._score)).to.deep.equal(all.slice(2).map((item) => item._score));
+                    expect(requests[0]._source).to.equal(false);   //a skip page took part
+                }
+
+                //A score threshold applies to the skipped hits too - the lowest scoring document is left out
+                const thresholdBody = { query: query, sort: [`_score`], min_score: (await MyClass.search({ query: query, sort: [`_score`] }))[4]._score };
+                const allAbove = await MyClass.search(thresholdBody);
+                expect(allAbove.length).to.equal(5);
+                const skippedAbove = await MyClass.search(thresholdBody, 2);
+                expect(skippedAbove.map((item) => item._id)).to.deep.equal(allAbove.slice(2).map((item) => item._id));
+            });
+        });
+
+        it(`skips the hits in front of "from" of a query asking for inner hits`, async () => {
+            await bootstrapTest.client.indices.create({
+                index: `odmtest_joined-abc123`,
+                aliases: { odmtest_joined: { is_write_index: true } },
+                mappings: { properties: { order: { type: `integer` }, relation: { type: `join`, relations: { parent: `child` } } } }
+            });
+            try {
+                class JoinedClass extends createClass(`joined`) {
+                    static async _getBulkSize() {
+                        return 1;
+                    }
+                }
+                const MyClass = JoinedClass.in(`odmtest`);
+
+                const operations = [];
+                for (let i = 0; i < 4; i++) {
+                    operations.push({ index: { _index: `odmtest_joined`, _id: `parent${i}` } });
+                    operations.push({ order: i, relation: `parent` });
+                    operations.push({ index: { _index: `odmtest_joined`, _id: `child${i}`, routing: `parent${i}` } });
+                    operations.push({ order: 10 + i, relation: { name: `child`, parent: `parent${i}` } });
+                }
+                await bootstrapTest.client.bulk({ operations: operations, refresh: true });
+
+                //The inner hits of a child need the "_id" of its parent even on a skip page
+                const body = { query: { has_child: { type: `child`, query: { match_all: {} }, inner_hits: {} } }, sort: [{ order: `asc` }] };
+                const { result, requests } = await recordSearchRequests(() => MyClass.search(body, 2, void 0, { source: true }));
+                expect(result.map((hit) => hit._id)).to.deep.equal([`parent2`, `parent3`]);
+                expect(result.map((hit) => hit.inner_hits.child.hits.hits[0]._id)).to.deep.equal([`child2`, `child3`]);
+
+                //Such skip pages stay as small as the ordinary ones
+                expect(requests.map((request) => request.size)).to.deep.equal([1, 1, 1, 1, 1]);
+                expect(requests.map((request) => request._source)).to.deep.equal([false, false, true, true, true]);
+            } finally {
+                await bootstrapTest.client.indices.delete({ index: `odmtest_joined-abc123`, ignore_unavailable: true });
+            }
+        });
+
+        it(`computes the aggregations only by the first request of an implicit PIT`, async () => {
+            await withSkippingIndex(async (MyClass) => {
+                const body = {
+                    query: { match_all: {} },
+                    aggs: { groups: { terms: { field: `group.keyword` } } },
+                    suggest: { spelling: { text: `helo`, term: { field: `text` } } }
+                };
+
+                //No from/size -> all 6 documents in pages of 2
+                const { result, requests } = await recordSearchRequests(() => MyClass.search(body));
+                expect(result.length).to.equal(6);
+                expect(result._total).to.equal(6);
+                expect(result.aggregations.groups.buckets.map((bucket) => `${bucket.key}:${bucket.doc_count}`).sort()).to.deep.equal([`g0:3`, `g1:3`]);
+
+                expect(requests.map((request) => request.size)).to.deep.equal([2, 2, 2, 2]);
+                expect(requests.map((request) => request.aggs !== void 0)).to.deep.equal([true, false, false, false]);
+                expect(requests.map((request) => request.suggest !== void 0)).to.deep.equal([true, false, false, false]);
+                expect(requests.map((request) => request.track_total_hits)).to.deep.equal([true, false, false, false]);
+
+                //Nothing is skipped
+                expect(requests.every((request) => request._source === void 0)).to.equal(true);
+            });
+        });
+
+        it(`serves a zero size without a PIT whatever the "from" is`, async () => {
+            const openedIds = [];
+            class SpyClass extends createClass(`users`) {
+                static async openPIT() {
+                    const id = await super.openPIT();
+                    openedIds.push(id);
+                    return id;
+                }
+            }
+            const MyClass = SpyClass.in(`odmtest`);
+
+            const body = { query: { match_all: {} }, aggs: { statuses: { terms: { field: `status` } } } };
+            const { result, requests } = await recordSearchRequests(() => MyClass.search(body, 50000, 0));
+            expect(result.length).to.equal(0);
+            expect(result._total).to.equal(2);     //the two beforeEach fixture users
+            expect(result.aggregations.statuses.buckets.length).to.equal(2);
+
+            expect(openedIds.length).to.equal(0);
+            expect(requests.length).to.equal(1);
+            expect(requests[0].from).to.equal(0);
+            expect(requests[0].size).to.equal(0);
+            expect(requests[0].pit).to.be.undefined;
+        });
     });
 
     describe(`search() highlighting`, () => {
@@ -1772,6 +2184,76 @@ describe(`BaseModel class`, function() {
             } finally {
                 await MyClass.closePIT(myPIT);
             }
+        });
+
+        it(`computes the aggregations and the total by the first page only`, async () => {
+            await withSkippingIndex(async (MyClass) => {
+                const body = { query: { match_all: {} }, aggs: { groups: { terms: { field: `group.keyword` } } } };
+                const originalBody = structuredClone(body);
+
+                const { result: bulks, requests } = await recordSearchRequests(async () => {
+                    const collected = [];
+                    for await (const bulk of MyClass.bulkIterator(body)) {
+                        collected.push(bulk);
+                    }
+                    return collected;
+                });
+
+                //6 documents in pages of 2, then the empty page ending the iteration
+                expect(bulks.map((bulk) => bulk.length)).to.deep.equal([2, 2, 2]);
+                expect(bulks[0].aggregations.groups.buckets.map((bucket) => `${bucket.key}:${bucket.doc_count}`).sort()).to.deep.equal([`g0:3`, `g1:3`]);
+                for (const bulk of bulks) {
+                    expect(bulk.aggregations).to.equal(bulks[0].aggregations);
+                    expect(bulk._total).to.equal(6);
+                }
+                expect(body).to.deep.equal(originalBody);
+
+                expect(requests.length).to.equal(4);
+                expect(requests.map((request) => request.aggs !== void 0)).to.deep.equal([true, false, false, false]);
+                expect(requests.map((request) => request.track_total_hits)).to.deep.equal([true, false, false, false]);
+            });
+        });
+
+        it(`leaves the total out of every page when it is not tracked`, async () => {
+            await withSkippingIndex(async (MyClass) => {
+                const { result: bulks, requests } = await recordSearchRequests(async () => {
+                    const collected = [];
+                    for await (const bulk of MyClass.bulkIterator({ query: { match_all: {} } }, { trackTotalHits: false })) {
+                        collected.push(bulk);
+                    }
+                    return collected;
+                });
+
+                expect(bulks.length).to.equal(3);
+                expect(bulks.every((bulk) => bulk._total === void 0)).to.equal(true);
+                expect(requests.every((request) => request.track_total_hits === false)).to.equal(true);
+            });
+        });
+
+        it(`computes the aggregations by the first page only with an explicit PIT and plain objects`, async () => {
+            await withSkippingIndex(async (MyClass) => {
+                const body = { query: { match_all: {} }, aggs: { groups: { terms: { field: `group.keyword` } } } };
+                const myPIT = await MyClass.openPIT();
+                try {
+                    const { result: bulks, requests } = await recordSearchRequests(async () => {
+                        const collected = [];
+                        for await (const bulk of MyClass.bulkIterator(body, { pitId: myPIT, source: [`order`] })) {
+                            collected.push(bulk);
+                        }
+                        return collected;
+                    });
+
+                    expect(bulks.flat().map((hit) => hit._source.order).sort()).to.deep.equal([0, 1, 2, 3, 4, 5]);
+                    for (const bulk of bulks) {
+                        expect(bulk.aggregations).to.equal(bulks[0].aggregations);
+                        expect(bulk._total).to.equal(6);
+                    }
+                    expect(bulks[0].aggregations.groups.buckets.length).to.equal(2);
+                    expect(requests.map((request) => request.aggs !== void 0)).to.deep.equal([true, false, false, false]);
+                } finally {
+                    await MyClass.closePIT(myPIT);
+                }
+            });
         });
     });
 

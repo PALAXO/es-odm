@@ -1,6 +1,6 @@
 {
   "name": "es-odm",
-  "version": "8.0.0",
+  "version": "8.0.1",
   "description": "Object Document Mapper for Elasticsearch 9 - maps ES documents onto JavaScript classes with Joi validation, bulk operations and multi-tenant aliases",
   "type": "module",
   "keywords": [

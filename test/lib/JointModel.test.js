@@ -1,6 +1,6 @@
 import Joi from 'joi';
 import bootstrapTest from '../bootstrapTests.js';
-import { createClass, BaseModel, JointModel, BulkArray } from '../../index.js';
+import { createClass, BaseModel, JointModel, BulkArray, esClient } from '../../index.js';
 
 describe(`JointModel class`, function() {
     this.timeout(testTimeout);
@@ -754,6 +754,54 @@ describe(`JointModel class`, function() {
             await UserClass.search({ query: { match_all: {} } });
 
             await expect(jointModel.search()).to.be.eventually.rejectedWith(`Unable to match index 'odmtest_users-abc123' to any of the recorded models.`);
+        });
+
+        it(`skips the hits in front of "from" across the models`, async () => {
+            const jointModel = new JointModel();
+
+            //A skip page needs "from" of at least one page
+            class SmallUsers extends createClass(`users`) {
+                static async _getBulkSize() {
+                    return 1;
+                }
+            }
+            class SmallDocuments extends createClass(`documents`) {
+                static async _getBulkSize() {
+                    return 1;
+                }
+            }
+
+            const UserClass = jointModel.recordSearch(SmallUsers.in(`odmtest`));
+            const DocumentClass = jointModel.recordSearch(SmallDocuments.in(`odmtest`));
+            await UserClass.search({ query: { match_all: {} } });
+            await DocumentClass.search({ query: { match_all: {} } });
+
+            //No size -> implicit PIT; the skipped hits carry no "_source", none of them may reach an instance
+            const sort = [{ _index: `asc` }];  //the PIT adds its own tiebreaker
+            const all = await jointModel.search({ sort: sort });
+            expect(all.length).to.equal(3);     //the two beforeEach fixture users and the document
+
+            //Pass-through spy on the client, restored right away
+            const client = esClient.client;
+            const originalSearch = client.search;
+            const requests = [];
+            client.search = function(params, options) {
+                requests.push(params);
+                return originalSearch.call(this, params, options);
+            };
+            let skipped;
+            try {
+                skipped = await jointModel.search({ sort: sort }, 1);
+            } finally {
+                delete client.search;
+                if (client.search !== originalSearch) {
+                    client.search = originalSearch;
+                }
+            }
+            expect(requests[0]._source).to.equal(false);   //a skip page took part
+            expect(skipped.map((item) => item._id)).to.deep.equal(all.slice(1).map((item) => item._id));
+            expect(skipped.map((item) => item.constructor._name)).to.deep.equal(all.slice(1).map((item) => item.constructor._name));
+            expect(skipped._total).to.equal(3);
         });
     });
 
