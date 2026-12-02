@@ -47,7 +47,9 @@ declare function createClass<B extends abstract new (...args: any) => BaseModel 
  * - "retries" is the policy of repeating a call ES answered with 429: the call is repeated at most "maxRetries" times,
  *   waiting "100 * base ^ attempt" milliseconds before each attempt. Not to be confused with the "maxRetries" of
  *   "setClient", which the ES client applies to connection failures itself
- * @param configuration {{warning?: {downloadedMiB?: string | number, searchCalls?: string | number}, retries?: {base?: string | number, maxRetries?: string | number}}=}
+ * - "bulk.maxSizeMiB" is the maximum size of a single bulk request body in MiB, 80 by default - a larger bulk is split
+ *   before it is sent, safely below the "http.max_content_length" limit of ES
+ * @param configuration {{warning?: {downloadedMiB?: string | number, searchCalls?: string | number}, retries?: {base?: string | number, maxRetries?: string | number}, bulk?: {maxSizeMiB?: string | number}}=}
  */
 declare function setConfiguration(configuration?: {
     warning?: {
@@ -57,6 +59,9 @@ declare function setConfiguration(configuration?: {
     retries?: {
         base?: string | number;
         maxRetries?: string | number;
+    };
+    bulk?: {
+        maxSizeMiB?: string | number;
     };
 } | undefined): void;
 /**
@@ -72,6 +77,9 @@ declare function callEs(functionPath: string, params?: Record<string, any> | und
 /**
  * Sends given operations through the ES Bulk API, splitting the payload when it is too large
  * All operations must be of the same type, payload lines must directly follow their operation line
+ * A payload larger than "bulk.maxSizeMiB" of "setConfiguration" is split before it is sent, one or two lines are sent
+ * whatever their size; a payload ES refuses as too large (413) is split as well. The lines are serialized chunk by
+ * chunk, so a line which can't be serialized throws once its chunk is reached and the chunks sent before stay written
  * @param operations {NonNullable<import('@elastic/elasticsearch').estypes.BulkRequest['operations']>} Bulk API operations
  * @param refresh {boolean | string=} "refresh" parameter of the bulk API
  * @returns {Promise<import('@elastic/elasticsearch').estypes.BulkResponse>} ES bulk response

@@ -109,11 +109,12 @@ declare class Elasticsearch {
     count(index: string | Array<string>, body?: any | undefined): Promise<EsResponse>;
     /**
      * Sends given operations through the Bulk API
-     * @param operations {Array<Object>} Bulk API operations
+     * The library passes every line already serialized - the client sends a string line as it is and serializes any other
+     * @param operations {Array<Object | string>} Bulk API operations, each one a line of the request body
      * @param refresh    {boolean | string=} "refresh" parameter of the API
      * @returns {Promise<EsResponse>} ES response
      */
-    bulk(operations: Array<any>, refresh?: (boolean | string) | undefined): Promise<EsResponse>;
+    bulk(operations: Array<any | string>, refresh?: (boolean | string) | undefined): Promise<EsResponse>;
     /**
      * Creates given index
      * @param index {string} Index to be created

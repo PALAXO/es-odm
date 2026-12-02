@@ -472,6 +472,10 @@ async function moduleApi(): Promise<void> {
     setConfiguration({ retries: { maxRetries: `10` } });
     // @ts-expect-error - the retry policy has no such member
     setConfiguration({ retries: { maxAttempts: 10 } });
+    setConfiguration({ bulk: { maxSizeMiB: 80 } });
+    setConfiguration({ bulk: { maxSizeMiB: `0.5` } });
+    // @ts-expect-error - the maximum bulk size is set in MiB
+    setConfiguration({ bulk: { maxSizeB: 83886080 } });
 
     setClient(`http://localhost:9200`);
     setClient(`http://localhost:9200`, { pitTimeoutSeconds: 30 });

@@ -43,9 +43,12 @@ declare class MyAction {
      */
     closePIT(id: string): Promise<boolean>;
     /**
-     * Sends ES bulk request, handles "Request Entity Too Large" and "Invalid string length"
+     * Sends ES bulk request, splits it when it exceeds the configured maximum size ("es:bulk:maxSizeB") and handles
+     * "Request Entity Too Large" and "Invalid string length"
      * It is necessary for the bulk elements to be of the same type, eg. you cannot mix save and delete requests
-     * @param bulkSave {Array<{}>}
+     * The lines are serialized chunk by chunk - a line which can't be serialized throws once its chunk is reached, the
+     * chunks sent before it stay written
+     * @param bulkSave {Array<{}>} Bulk operations, a string is sent as an already serialized line
      * @param refresh {boolean | string}
      * @param numberOfProcessed {number}
      * @param bulkSize {number}
